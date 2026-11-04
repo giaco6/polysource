@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -65,11 +66,17 @@ const (
 
 	WriteFilePerm = 0o644
 
-	DebounceTimeMs = 10
+	RetryTimeMs = 50 * time.Millisecond
 )
 
 //go:embed def.new.luau
 var newDefs []byte
+
+var errIncomplete = errors.New("file incomplete")
+
+var zstdDecoder = sync.OnceValues(func() (*zstd.Decoder, error) {
+	return zstd.NewReader(nil, zstd.WithDecoderConcurrency(0))
+})
 
 var version = "dev"
 
@@ -94,16 +101,16 @@ func main() {
 }
 
 func runDefs(args []string) error {
-	fs := flag.NewFlagSet("polysource defs", flag.ExitOnError)
-	fs.Usage = func() {
+	flagSet := flag.NewFlagSet("polysource defs", flag.ExitOnError)
+	flagSet.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage:")
 		fmt.Fprintln(os.Stderr, DefsUsage)
 		fmt.Fprintln(os.Stderr)
-		fs.PrintDefaults()
+		flagSet.PrintDefaults()
 	}
-	fs.Parse(args)
+	flagSet.Parse(args)
 
-	root, err := resolveRoot(fs)
+	root, err := resolveRoot(flagSet)
 	if err != nil {
 		return err
 	}
@@ -111,19 +118,19 @@ func runDefs(args []string) error {
 }
 
 func runSourcemap(args []string) error {
-	fs := flag.NewFlagSet("polysource", flag.ExitOnError)
-	worldFlag := fs.String("world", "", "generate for a specific world file instead of the project's MainWorld")
-	watchFlag := fs.Bool("watch", false, "watch project files and regenerate")
-	fs.Usage = func() {
+	flagSet := flag.NewFlagSet("polysource", flag.ExitOnError)
+	worldFlag := flagSet.String("world", "", "generate for a specific world file instead of the project's MainWorld")
+	watchFlag := flagSet.Bool("watch", false, "watch project files and regenerate")
+	flagSet.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage:")
 		fmt.Fprintln(os.Stderr, SourcemapUsage)
 		fmt.Fprintln(os.Stderr, DefsUsage)
 		fmt.Fprintln(os.Stderr)
-		fs.PrintDefaults()
+		flagSet.PrintDefaults()
 	}
-	fs.Parse(args)
+	flagSet.Parse(args)
 
-	root, err := resolveRoot(fs)
+	root, err := resolveRoot(flagSet)
 	if err != nil {
 		return err
 	}
@@ -149,15 +156,15 @@ func runSourcemap(args []string) error {
 	return generate(root, worldFile)
 }
 
-func resolveRoot(fs *flag.FlagSet) (string, error) {
-	if len(fs.Args()) == 1 {
-		abs, err := filepath.Abs(fs.Args()[0])
+func resolveRoot(flagSet *flag.FlagSet) (string, error) {
+	if len(flagSet.Args()) == 1 {
+		abs, err := filepath.Abs(flagSet.Args()[0])
 		if err != nil {
 			return "", fmt.Errorf("resolve root: %w", err)
 		}
 		return abs, nil
 	} else {
-		fs.Usage()
+		flagSet.Usage()
 		os.Exit(2)
 		return "", nil
 	}
@@ -179,30 +186,30 @@ func generateDefs(root string) error {
 	return nil
 }
 
-func readProjectFile(root, filename string) (*PolyProject, error) {
+func readProjectFile(root, filename string) (PolyProject, error) {
 	data, err := os.ReadFile(filepath.Join(root, filename))
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", filename, err)
+		return PolyProject{}, fmt.Errorf("read %s: %w", filename, err)
 	}
 
 	var s PolyProject
 	if err := json.Unmarshal(data, &s); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", filename, err)
+		return PolyProject{}, fmt.Errorf("parse %s: %w", filename, err)
 	}
 
-	return &s, nil
+	return s, nil
 }
 
 func watchWorld(root string, path string) error {
-	w, err := fsnotify.NewWatcher()
+	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		return fmt.Errorf("create watcher: %w", err)
 	}
-	defer w.Close()
+	defer watcher.Close()
 
 	dstPath := filepath.Join(root, path)
 
-	err = w.Add(dstPath)
+	err = watcher.Add(dstPath)
 	if err != nil {
 		return fmt.Errorf("watch %s: %w", dstPath, err)
 	}
@@ -212,19 +219,36 @@ func watchWorld(root string, path string) error {
 	}
 	fmt.Println("listening for changes in " + dstPath)
 
-	var debounce *time.Timer
+	retry := time.NewTimer(time.Hour)
+	retry.Stop()
+	defer retry.Stop()
+
 	for {
 		select {
-		case <-w.Events:
-			if debounce != nil {
-				debounce.Stop()
+		case <-watcher.Events:
+		drain:
+			for {
+				select {
+				case <-watcher.Events:
+				default:
+					break drain
+				}
 			}
-			debounce = time.AfterFunc(DebounceTimeMs*time.Millisecond, func() {
-				if err := generate(root, path); err != nil {
+
+			if err := generate(root, path); err != nil {
+				if errors.Is(err, errIncomplete) {
+					retry.Reset(RetryTimeMs)
+					continue
+				} else {
 					fmt.Fprintln(os.Stderr, "error:", err)
 				}
-			})
-		case err := <-w.Errors:
+			}
+			retry.Stop()
+		case <-retry.C:
+			if err := generate(root, path); err != nil {
+				fmt.Fprintln(os.Stderr, "retry error:", err)
+			}
+		case err := <-watcher.Errors:
 			return fmt.Errorf("watcher: %w", err)
 		}
 	}
@@ -243,37 +267,39 @@ func generate(root string, path string) error {
 
 	sourcemap := toSourcemap(world, strings.TrimSuffix(filepath.Base(path), WorldFileExt), metas)
 
-	return emitSourcemap(root, &sourcemap)
+	return emitSourcemap(root, sourcemap)
 }
 
-func readWorldFile(root, filename string) (*PolyWorld, error) {
+func readWorldFile(root, filename string) (PolyWorld, error) {
 	compressedData, err := os.ReadFile(filepath.Join(root, filename))
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", filename, err)
+		return PolyWorld{}, fmt.Errorf("read %s: %w", filename, err)
 	}
 
 	var data []byte
-	if len(compressedData) > 0 && compressedData[0] == '{' {
+	if len(compressedData) == 0 {
+		return PolyWorld{}, fmt.Errorf("read %s: %w", filename, errIncomplete)
+	}
+	if compressedData[0] == '{' {
 		data = compressedData
 	} else {
-		decoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(0))
+		decoder, err := zstdDecoder()
 		if err != nil {
-			return nil, fmt.Errorf("create zstd decoder: %w", err)
+			return PolyWorld{}, fmt.Errorf("create zstd decoder: %w", err)
 		}
-		defer decoder.Close()
 
 		data, err = decoder.DecodeAll(compressedData, nil)
 		if err != nil {
-			return nil, fmt.Errorf("decompress %s: %w", filename, err)
+			return PolyWorld{}, fmt.Errorf("decompress %s: %w", filename, err)
 		}
 	}
 
 	var s PolyWorld
 	if err := json.Unmarshal(data, &s); err != nil {
-		return nil, fmt.Errorf("parse %s: %w", filename, err)
+		return PolyWorld{}, fmt.Errorf("parse %s: %w (%w)", filename, errIncomplete, err)
 	}
 
-	return &s, nil
+	return s, nil
 }
 
 func scanMetaFiles(root string) (map[string]string, error) {
@@ -296,14 +322,13 @@ func scanMetaFiles(root string) (map[string]string, error) {
 		var meta struct {
 			ID string `json:"id"`
 		}
-		if err := json.Unmarshal(data, &meta); err != nil {
-			fmt.Fprintf(os.Stderr, "warn: skipping %s: %v\n", d.Name(), err)
-			return nil
+		if len(data) == 0 || json.Unmarshal(data, &meta) != nil {
+			return fmt.Errorf("%s: %w", d.Name(), errIncomplete)
 		}
 
 		relPath, err := filepath.Rel(root, path)
 		if err != nil {
-			return err // Unreachable
+			return err
 		}
 
 		metas[meta.ID] = filepath.ToSlash(strings.TrimSuffix(relPath, MetaFileExt))
@@ -313,7 +338,7 @@ func scanMetaFiles(root string) (map[string]string, error) {
 	return metas, err
 }
 
-func toSourcemap(world *PolyWorld, worldname string, metas map[string]string) Node {
+func toSourcemap(world PolyWorld, worldname string, metas map[string]string) Node {
 	node := Node{
 		Name:      worldname,
 		ClassName: "DataModel",
@@ -323,8 +348,11 @@ func toSourcemap(world *PolyWorld, worldname string, metas map[string]string) No
 		return node
 	}
 
-	for _, child := range world.Objects[0].Children {
-		node.Children = append(node.Children, toNode(&child, metas))
+	children := world.Objects[0].Children
+
+	node.Children = make([]Node, len(children))
+	for i := range children {
+		node.Children[i] = toNode(&children[i], metas)
 	}
 	return node
 }
@@ -347,13 +375,14 @@ func toNode(object *PolyObject, metas map[string]string) Node {
 		}
 	}
 
-	for _, child := range object.Children {
-		node.Children = append(node.Children, toNode(&child, metas))
+	node.Children = make([]Node, len(object.Children))
+	for i := range object.Children {
+		node.Children[i] = toNode(&object.Children[i], metas)
 	}
 	return node
 }
 
-func emitSourcemap(root string, sourcemap *Node) error {
+func emitSourcemap(root string, sourcemap Node) error {
 	out, err := json.MarshalIndent(sourcemap, "", "    ")
 	if err != nil {
 		return err
