@@ -3236,7 +3236,7 @@ declare extern type NPC extends Physical with
 	read LeftGround: PTSignal
 	--- Fires when the NPC sits on a seat.
 	read Seated: PTSignal<Seat>
-	--- Fires when the NPC exits from a seart.
+	--- Fires when the NPC exits from a seat.
 	read Unseated: PTSignal<Seat>
 	--- Triggered when the NPC lands on the ground after a jump or fall.
 	read Landed: PTSignal
