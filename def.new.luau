@@ -388,7 +388,6 @@ declare Enums: {
 	prompt.UIMode = Enums.UIMode.GUI3D
 	```
 	]] 
-
 	UIMode: {
 		--- Shows the standard interaction prompt
 		Default: UIMode,
