@@ -114,7 +114,9 @@ declare Hooks: HookService
 
 declare Worlds: WorldsService
 
+--- PTSignalConnection represents a signal for this connection
 declare extern type PTSignalConnection with
+  --- Disconnect this signal
 	function Disconnect(self)
 end
 
